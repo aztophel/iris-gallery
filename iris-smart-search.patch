@@ -1,0 +1,1650 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 6aa0571..ab27eab 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -1,3 +1,7 @@
++import java.net.URI
++import java.security.MessageDigest
++import java.util.zip.ZipFile
++
+ plugins {
+     id("com.android.application")
+     id("org.jetbrains.kotlin.plugin.compose")
+@@ -68,3 +72,104 @@ dependencies {
+     debugImplementation("androidx.compose.ui:ui-tooling")
+     debugImplementation("androidx.compose.ui:ui-test-manifest")
+ }
++
++// ---- Search inside photos. Kept at the end of the file so upstream changes rarely collide. ----
++android {
++    defaultConfig {
++        // Optional: -PirisAbi=arm64-v8a builds a much smaller APK for one CPU type (e.g. Pixel phones).
++        (project.findProperty("irisAbi") as String?)?.let { ndk { abiFilters += it } }
++        proguardFiles("proguard-search.pro")
++    }
++    // Models are memory-mapped straight out of the APK, which requires them to be stored uncompressed.
++    androidResources {
++        noCompress += "onnx"
++    }
++}
++
++dependencies {
++    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.27.0")
++}
++
++/**
++ * Downloads the search models at build time (about 170 MB, once) and checks every file against a
++ * pinned SHA-256. The app itself still has no network access.
++ */
++abstract class FetchSearchModels : DefaultTask() {
++    @get:Internal
++    abstract val cacheDir: DirectoryProperty
++
++    @get:OutputDirectory
++    abstract val outputDir: DirectoryProperty
++
++    @TaskAction
++    fun fetch() {
++        val cache = cacheDir.get().asFile.apply { mkdirs() }
++        cache.resolve(".gitignore").writeText("*\n")
++        val assets = outputDir.get().asFile.resolve("search").apply { mkdirs() }
++
++        fun sha256(file: File): String {
++            val digest = MessageDigest.getInstance("SHA-256")
++            file.inputStream().use { input ->
++                val buffer = ByteArray(1 shl 16)
++                while (true) {
++                    val read = input.read(buffer)
++                    if (read < 0) break
++                    digest.update(buffer, 0, read)
++                }
++            }
++            return digest.digest().joinToString("") { "%02x".format(it) }
++        }
++
++        fun download(url: String, name: String, hash: String): File {
++            val target = cache.resolve(name)
++            if (target.exists() && sha256(target) == hash) return target
++            logger.lifecycle("Downloading $name")
++            val partial = cache.resolve("$name.part")
++            URI(url).toURL().openStream().use { input -> partial.outputStream().use { input.copyTo(it) } }
++            val actual = sha256(partial)
++            check(actual == hash) { "Checksum mismatch for $name: expected $hash, got $actual" }
++            partial.copyTo(target, overwrite = true)
++            partial.delete()
++            return target
++        }
++
++        val clip = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6ef1ebc8b0766a7a8d11b146462c99cdf74dd22d/onnx"
++        download(
++            "$clip/vision_model_quantized.onnx", "clip_vision.onnx",
++            "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299",
++        ).copyTo(assets.resolve("clip_vision.onnx"), overwrite = true)
++        download(
++            "$clip/text_model_quantized.onnx", "clip_text.onnx",
++            "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a",
++        ).copyTo(assets.resolve("clip_text.onnx"), overwrite = true)
++        // Not named .gz, because the Android build tools would silently unpack it.
++        download(
++            "https://github.com/openai/CLIP/raw/main/clip/bpe_simple_vocab_16e6.txt.gz", "clip_bpe.bin",
++            "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a",
++        ).copyTo(assets.resolve("clip_bpe.bin"), overwrite = true)
++
++        val wheel = download(
++            "https://files.pythonhosted.org/packages/ba/12/1e5497183bdbe782dbb91bad1d0d2297dba4d2831b2652657f7517bfc6df/rapidocr_onnxruntime-1.4.4-py3-none-any.whl",
++            "rapidocr.whl",
++            "971d7d5f223a7a808662229df1ef69893809d8457d834e6373d3854bc1782cbf",
++        )
++        ZipFile(wheel).use { zip ->
++            mapOf("ocr_det.onnx" to "ch_PP-OCRv4_det_infer.onnx", "ocr_rec.onnx" to "ch_PP-OCRv4_rec_infer.onnx")
++                .forEach { (asset, entry) ->
++                    zip.getInputStream(zip.getEntry("rapidocr_onnxruntime/models/$entry")).use { input ->
++                        assets.resolve(asset).outputStream().use { input.copyTo(it) }
++                    }
++                }
++        }
++    }
++}
++
++androidComponents {
++    onVariants { variant ->
++        val name = variant.name.replaceFirstChar { it.uppercase() }
++        val task = tasks.register<FetchSearchModels>("fetch${name}SearchModels") {
++            cacheDir.set(rootProject.layout.projectDirectory.dir(".search-models"))
++        }
++        variant.sources.assets?.addGeneratedSourceDirectory(task, FetchSearchModels::outputDir)
++    }
++}
+diff --git a/app/proguard-search.pro b/app/proguard-search.pro
+new file mode 100644
+index 0000000..64fe044
+--- /dev/null
++++ b/app/proguard-search.pro
+@@ -0,0 +1,2 @@
++# ONNX Runtime classes are looked up by name from native code.
++-keep class ai.onnxruntime.** { *; }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 4243e86..d01cab1 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -183,6 +183,10 @@
+                 <data android:mimeType="image/*" />
+             </intent-filter>
+         </activity>
++        <service
++            android:name=".search.SearchIndexJob"
++            android:exported="false"
++            android:permission="android.permission.BIND_JOB_SERVICE" />
+         <receiver android:name=".MemoriesReceiver" android:exported="false" />
+         <receiver android:name=".data.AutoBackupReceiver" android:exported="false" />
+         <receiver android:name=".BootReceiver" android:exported="false">
+diff --git a/app/src/main/java/com/iris/gallery/search/BitmapLoader.kt b/app/src/main/java/com/iris/gallery/search/BitmapLoader.kt
+new file mode 100644
+index 0000000..c6cd540
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/BitmapLoader.kt
+@@ -0,0 +1,57 @@
++package com.iris.gallery.search
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.ImageDecoder
++import android.graphics.Matrix
++import android.net.Uri
++import android.os.Build
++import androidx.exifinterface.media.ExifInterface
++
++/** Decodes an upright, software-backed copy of a picture for the models. */
++internal fun loadRgbImage(context: Context, uri: Uri, maxSide: Int = 2048): RgbImage {
++    val bitmap = if (Build.VERSION.SDK_INT >= 28) {
++        ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
++            val scale = maxSide.toFloat() / maxOf(info.size.width, info.size.height)
++            if (scale < 1f) {
++                decoder.setTargetSize(
++                    (info.size.width * scale).toInt().coerceAtLeast(1),
++                    (info.size.height * scale).toInt().coerceAtLeast(1),
++                )
++            }
++            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
++        }
++    } else {
++        decodeLegacy(context, uri, maxSide)
++    }
++    val pixels = IntArray(bitmap.width * bitmap.height)
++    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
++    // Flatten transparency onto white so dark text on a transparent PNG stays readable.
++    for (i in pixels.indices) {
++        val p = pixels[i]
++        val alpha = p ushr 24
++        if (alpha == 255) continue
++        var flat = -0x1000000
++        for (shift in 0..16 step 8) {
++            flat = flat or (((((p shr shift) and 0xFF) * alpha + 255 * (255 - alpha)) / 255) shl shift)
++        }
++        pixels[i] = flat
++    }
++    return RgbImage(bitmap.width, bitmap.height, pixels).also { bitmap.recycle() }
++}
++
++private fun decodeLegacy(context: Context, uri: Uri, maxSide: Int): Bitmap {
++    val resolver = context.contentResolver
++    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
++    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
++    options.inSampleSize = 1
++    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > maxSide) options.inSampleSize *= 2
++    options.inJustDecodeBounds = false
++    val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
++        ?: error("Cannot decode $uri")
++    val degrees = resolver.openInputStream(uri)?.use { ExifInterface(it).rotationDegrees } ?: 0
++    if (degrees == 0) return decoded
++    val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
++    return Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/ClipModel.kt b/app/src/main/java/com/iris/gallery/search/ClipModel.kt
+new file mode 100644
+index 0000000..a9bc312
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/ClipModel.kt
+@@ -0,0 +1,73 @@
++package com.iris.gallery.search
++
++import ai.onnxruntime.OnnxTensor
++import ai.onnxruntime.OrtEnvironment
++import ai.onnxruntime.OrtSession
++import java.nio.FloatBuffer
++import java.nio.LongBuffer
++import kotlin.math.roundToInt
++import kotlin.math.sqrt
++
++/** CLIP ViT-B/32. Pictures and phrases map into one space, so "dog" lands near photos of dogs. */
++class ClipImageEncoder(private val env: OrtEnvironment, private val session: OrtSession) : AutoCloseable {
++    fun encode(image: RgbImage): FloatArray {
++        val scale = 224f / minOf(image.width, image.height)
++        // Extreme panoramas are capped so the intermediate bitmap stays small.
++        val resized = image.resize(
++            (image.width * scale).roundToInt().coerceIn(224, 2240),
++            (image.height * scale).roundToInt().coerceIn(224, 2240),
++        ).centerCrop(224)
++        val mean = floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f)
++        val std = floatArrayOf(0.26862954f, 0.26130258f, 0.27577711f)
++        val area = 224 * 224
++        val input = FloatArray(3 * area)
++        for (i in 0 until area) {
++            val p = resized.pixels[i]
++            for (c in 0..2) input[c * area + i] = (((p shr (16 - 8 * c)) and 0xFF) / 255f - mean[c]) / std[c]
++        }
++        OnnxTensor.createTensor(env, FloatBuffer.wrap(input), longArrayOf(1, 3, 224, 224)).use { tensor ->
++            session.run(mapOf("pixel_values" to tensor)).use { result ->
++                return normalized(result.get("image_embeds").get() as OnnxTensor)
++            }
++        }
++    }
++
++    override fun close() = session.close()
++}
++
++class ClipTextEncoder(
++    private val env: OrtEnvironment,
++    private val session: OrtSession,
++    private val tokenizer: ClipTokenizer,
++) : AutoCloseable {
++    fun encode(text: String): FloatArray {
++        val ids = tokenizer.encode(text)
++        val shape = longArrayOf(1, ids.size.toLong())
++        val inputs = HashMap<String, OnnxTensor>()
++        try {
++            inputs["input_ids"] = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
++            if ("attention_mask" in session.inputNames) {
++                val end = ids.indexOfLast { it != 0L }
++                val mask = LongArray(ids.size) { if (it <= end) 1L else 0L }
++                inputs["attention_mask"] = OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape)
++            }
++            session.run(inputs).use { result ->
++                return normalized(result.get("text_embeds").get() as OnnxTensor)
++            }
++        } finally {
++            inputs.values.forEach { it.close() }
++        }
++    }
++
++    override fun close() = session.close()
++}
++
++private fun normalized(tensor: OnnxTensor): FloatArray {
++    val buffer = tensor.floatBuffer
++    val vector = FloatArray(buffer.remaining()).also { buffer.get(it) }
++    var sum = 0f
++    for (v in vector) sum += v * v
++    val norm = sqrt(sum).coerceAtLeast(1e-12f)
++    for (i in vector.indices) vector[i] /= norm
++    return vector
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/ClipTokenizer.kt b/app/src/main/java/com/iris/gallery/search/ClipTokenizer.kt
+new file mode 100644
+index 0000000..50b9615
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/ClipTokenizer.kt
+@@ -0,0 +1,78 @@
++package com.iris.gallery.search
++
++import java.io.InputStream
++import java.util.Locale
++import java.util.zip.GZIPInputStream
++
++/** Kotlin port of OpenAI CLIP's byte-level BPE tokenizer (MIT), fed by bpe_simple_vocab_16e6.txt.gz. */
++class ClipTokenizer(vocabulary: InputStream) {
++    private val byteSymbols: Array<String>
++    private val encoder = HashMap<String, Int>(60_000)
++    private val ranks = HashMap<Pair<String, String>, Int>(60_000)
++    private val pattern = Regex("""<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|\p{L}+|\p{N}|[^\s\p{L}\p{N}]+""")
++
++    init {
++        val printable = (('!'.code..'~'.code) + (0xA1..0xAC) + (0xAE..0xFF)).toList()
++        var extra = 0
++        byteSymbols = Array(256) { byte ->
++            (if (byte in printable) byte else 256 + extra++).toChar().toString()
++        }
++        val merges = GZIPInputStream(vocabulary).bufferedReader(Charsets.UTF_8).useLines { lines ->
++            lines.drop(1).take(49152 - 256 - 2).map { line ->
++                val space = line.indexOf(' ')
++                line.substring(0, space) to line.substring(space + 1)
++            }.toList()
++        }
++        // Order must match the reference: printable bytes first, then the remapped ones.
++        val alphabet = printable.map { it.toChar().toString() } +
++            (0..255).filter { it !in printable }.map { byteSymbols[it] }
++        val words = alphabet + alphabet.map { "$it</w>" } + merges.map { it.first + it.second } +
++            listOf("<|startoftext|>", "<|endoftext|>")
++        words.forEachIndexed { index, word -> encoder[word] = index }
++        merges.forEachIndexed { index, merge -> ranks[merge] = index }
++    }
++
++    /** Returns exactly [length] ids: start token, BPE tokens, end token, zero padding. */
++    fun encode(text: String, length: Int = 77): LongArray {
++        val cleaned = text.trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
++        val ids = ArrayList<Int>()
++        ids += encoder.getValue("<|startoftext|>")
++        for (match in pattern.findAll(cleaned)) {
++            val symbols = match.value.toByteArray(Charsets.UTF_8).joinToString("") { byteSymbols[it.toInt() and 0xFF] }
++            bpe(symbols).forEach { token -> encoder[token]?.let(ids::add) }
++        }
++        val body = ids.take(length - 1) + encoder.getValue("<|endoftext|>")
++        return LongArray(length) { body.getOrElse(it) { 0 }.toLong() }
++    }
++
++    private fun bpe(token: String): List<String> {
++        var word = token.map { it.toString() }.toMutableList()
++        word[word.lastIndex] = word.last() + "</w>"
++        while (word.size > 1) {
++            var best: Pair<String, String>? = null
++            var bestRank = Int.MAX_VALUE
++            for (i in 0 until word.size - 1) {
++                val pair = word[i] to word[i + 1]
++                val rank = ranks[pair] ?: continue
++                if (rank < bestRank) {
++                    bestRank = rank
++                    best = pair
++                }
++            }
++            val (first, second) = best ?: break
++            val merged = ArrayList<String>(word.size)
++            var i = 0
++            while (i < word.size) {
++                if (i < word.size - 1 && word[i] == first && word[i + 1] == second) {
++                    merged += first + second
++                    i += 2
++                } else {
++                    merged += word[i]
++                    i++
++                }
++            }
++            word = merged
++        }
++        return word
++    }
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/ImageOps.kt b/app/src/main/java/com/iris/gallery/search/ImageOps.kt
+new file mode 100644
+index 0000000..47fe9ae
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/ImageOps.kt
+@@ -0,0 +1,90 @@
++package com.iris.gallery.search
++
++import kotlin.math.abs
++import kotlin.math.ceil
++import kotlin.math.floor
++import kotlin.math.max
++import kotlin.math.min
++
++/** A decoded picture as packed ARGB pixels. Free of Android types so the models can run on a plain JVM. */
++class RgbImage(val width: Int, val height: Int, val pixels: IntArray) {
++    init {
++        require(width > 0 && height > 0 && pixels.size == width * height)
++    }
++
++    /**
++     * Anti-aliased (triangle filter) resize. Plain bilinear sampling skips pixels when shrinking a
++     * large photo, which hurts both text detection and CLIP accuracy.
++     */
++    fun resize(newWidth: Int, newHeight: Int): RgbImage {
++        if (newWidth == width && newHeight == height) return this
++        return RgbImage(width, newHeight, resample(pixels, width, height, newHeight, horizontal = false))
++            .let { RgbImage(newWidth, newHeight, resample(it.pixels, it.width, newHeight, newWidth, horizontal = true)) }
++    }
++
++    fun centerCrop(size: Int): RgbImage {
++        val left = (width - size) / 2
++        val top = (height - size) / 2
++        val out = IntArray(size * size)
++        for (y in 0 until size) System.arraycopy(pixels, (top + y) * width + left, out, y * size, size)
++        return RgbImage(size, size, out)
++    }
++
++    /** Bilinear sample at a fractional position, clamped to the edges. */
++    fun sample(x: Float, y: Float): Int {
++        val cx = x.coerceIn(0f, (width - 1).toFloat())
++        val cy = y.coerceIn(0f, (height - 1).toFloat())
++        val x0 = cx.toInt()
++        val y0 = cy.toInt()
++        val x1 = min(x0 + 1, width - 1)
++        val y1 = min(y0 + 1, height - 1)
++        val fx = cx - x0
++        val fy = cy - y0
++        val a = pixels[y0 * width + x0]
++        val b = pixels[y0 * width + x1]
++        val c = pixels[y1 * width + x0]
++        val d = pixels[y1 * width + x1]
++        var result = -0x1000000
++        for (shift in 0..16 step 8) {
++            val top = ((a shr shift) and 0xFF) * (1 - fx) + ((b shr shift) and 0xFF) * fx
++            val bottom = ((c shr shift) and 0xFF) * (1 - fx) + ((d shr shift) and 0xFF) * fx
++            result = result or ((top * (1 - fy) + bottom * fy + 0.5f).toInt().coerceIn(0, 255) shl shift)
++        }
++        return result
++    }
++
++    private fun resample(src: IntArray, w: Int, h: Int, newSize: Int, horizontal: Boolean): IntArray {
++        val oldSize = if (horizontal) w else h
++        val outW = if (horizontal) newSize else w
++        val outH = if (horizontal) h else newSize
++        val out = IntArray(outW * outH)
++        val scale = oldSize.toFloat() / newSize
++        val support = max(1f, scale)
++        val lines = if (horizontal) h else w
++        for (i in 0 until newSize) {
++            val center = (i + 0.5f) * scale - 0.5f
++            val first = max(0, ceil(center - support).toInt())
++            val last = min(oldSize - 1, floor(center + support).toInt())
++            val weights = FloatArray(last - first + 1) { max(0f, 1f - abs(first + it - center) / support) }
++            val total = weights.sum()
++            for (line in 0 until lines) {
++                var r = 0f
++                var g = 0f
++                var b = 0f
++                for (k in weights.indices) {
++                    val j = first + k
++                    val p = if (horizontal) src[line * w + j] else src[j * w + line]
++                    r += ((p shr 16) and 0xFF) * weights[k]
++                    g += ((p shr 8) and 0xFF) * weights[k]
++                    b += (p and 0xFF) * weights[k]
++                }
++                val pixel = -0x1000000 or
++                    ((r / total + 0.5f).toInt().coerceIn(0, 255) shl 16) or
++                    ((g / total + 0.5f).toInt().coerceIn(0, 255) shl 8) or
++                    (b / total + 0.5f).toInt().coerceIn(0, 255)
++                out[if (horizontal) line * outW + i else i * outW + line] = pixel
++            }
++        }
++        return out
++    }
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/OcrEngine.kt b/app/src/main/java/com/iris/gallery/search/OcrEngine.kt
+new file mode 100644
+index 0000000..47ecfe7
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/OcrEngine.kt
+@@ -0,0 +1,230 @@
++package com.iris.gallery.search
++
++import ai.onnxruntime.OnnxTensor
++import ai.onnxruntime.OrtEnvironment
++import ai.onnxruntime.OrtSession
++import java.nio.FloatBuffer
++import kotlin.math.abs
++import kotlin.math.atan2
++import kotlin.math.ceil
++import kotlin.math.cos
++import kotlin.math.max
++import kotlin.math.min
++import kotlin.math.roundToInt
++import kotlin.math.sin
++
++/**
++ * PP-OCRv4 mobile (Apache 2.0): a detector finds lines of text, a recognizer reads each one.
++ * The pre/post-processing follows RapidOCR, with a simpler box fit.
++ */
++class OcrEngine(
++    private val env: OrtEnvironment,
++    private val detector: OrtSession,
++    private val recognizer: OrtSession,
++) : AutoCloseable {
++    private val characters: List<String> = listOf("") +
++        recognizer.metadata.customMetadata.getValue("character").lines().dropLastWhile { it.isEmpty() } +
++        " "
++
++    /** A rotated rectangle in image coordinates; [angle] is the reading direction in radians. */
++    private class Box(val cx: Float, val cy: Float, val width: Float, val height: Float, val angle: Float)
++
++    /** Returns one string per recognised line, roughly in reading order. */
++    fun read(image: RgbImage, checkCancelled: () -> Unit = {}): List<String> =
++        detect(image)
++            .sortedByDescending { it.width * it.height }
++            .take(MAX_LINES)
++            .sortedWith(compareBy<Box> { (it.cy / 16).toInt() }.thenBy { it.cx })
++            .mapNotNull {
++                checkCancelled()
++                recognize(image, it)
++            }
++
++    private fun detect(image: RgbImage): List<Box> {
++        val scale = min(1f, DETECT_SIDE.toFloat() / max(image.width, image.height))
++        val w = max(1, (image.width * scale / 32).roundToInt()) * 32
++        val h = max(1, (image.height * scale / 32).roundToInt()) * 32
++        val resized = image.resize(w, h)
++        val probabilities = run(detector, toTensorData(resized, w), w, h) { tensor ->
++            val buffer = tensor.floatBuffer
++            FloatArray(buffer.remaining()).also { buffer.get(it) }
++        }
++        val scaleX = image.width.toFloat() / w
++        val scaleY = image.height.toFloat() / h
++
++        // 2x2 dilation joins characters that the threshold split apart.
++        val mask = BooleanArray(w * h)
++        for (y in 0 until h) for (x in 0 until w) {
++            if (probabilities[y * w + x] <= 0.3f) continue
++            for (dy in 0..1) for (dx in 0..1) {
++                if (x + dx < w && y + dy < h) mask[(y + dy) * w + x + dx] = true
++            }
++        }
++
++        val boxes = ArrayList<Box>()
++        val stack = IntArray(w * h)
++        val members = IntArray(w * h)
++        for (start in mask.indices) {
++            if (!mask[start]) continue
++            var top = 0
++            var count = 0
++            var score = 0f
++            stack[top++] = start
++            mask[start] = false
++            while (top > 0) {
++                val index = stack[--top]
++                members[count++] = index
++                score += probabilities[index]
++                val x = index % w
++                val y = index / w
++                fun visit(next: Int) {
++                    if (mask[next]) {
++                        mask[next] = false
++                        stack[top++] = next
++                    }
++                }
++                if (x > 0) visit(index - 1)
++                if (x < w - 1) visit(index + 1)
++                if (y > 0) visit(index - w)
++                if (y < h - 1) visit(index + w)
++            }
++            if (count < 16 || score / count < 0.5f) continue
++            fit(members, count, w, scaleX, scaleY)?.let(boxes::add)
++        }
++        return boxes
++    }
++
++    /** Fits a rectangle along the principal axis of a blob, then pads it like DB's "unclip" step. */
++    private fun fit(members: IntArray, count: Int, stride: Int, scaleX: Float, scaleY: Float): Box? {
++        var mx = 0.0
++        var my = 0.0
++        for (i in 0 until count) {
++            mx += (members[i] % stride) * scaleX
++            my += (members[i] / stride) * scaleY
++        }
++        mx /= count
++        my /= count
++        var xx = 0.0
++        var yy = 0.0
++        var xy = 0.0
++        for (i in 0 until count) {
++            val dx = (members[i] % stride) * scaleX - mx
++            val dy = (members[i] / stride) * scaleY - my
++            xx += dx * dx
++            yy += dy * dy
++            xy += dx * dy
++        }
++        var angle = 0.5 * atan2(2 * xy, xx - yy)
++        // Nearly round blobs (a single letter) have no meaningful direction.
++        val spread = kotlin.math.hypot(xx - yy, 2 * xy)
++        if (spread < 0.35 * (xx + yy)) angle = 0.0
++        val c = cos(angle)
++        val s = sin(angle)
++        var minU = Double.MAX_VALUE
++        var maxU = -Double.MAX_VALUE
++        var minV = Double.MAX_VALUE
++        var maxV = -Double.MAX_VALUE
++        for (i in 0 until count) {
++            val dx = (members[i] % stride) * scaleX - mx
++            val dy = (members[i] / stride) * scaleY - my
++            val u = dx * c + dy * s
++            val v = -dx * s + dy * c
++            minU = min(minU, u)
++            maxU = max(maxU, u)
++            minV = min(minV, v)
++            maxV = max(maxV, v)
++        }
++        val width = maxU - minU + scaleX
++        val height = maxV - minV + scaleY
++        if (min(width, height) < 4) return null
++        val pad = width * height * 1.6 / (2 * (width + height))
++        val midU = (minU + maxU) / 2
++        val midV = (minV + maxV) / 2
++        return Box(
++            cx = (mx + midU * c - midV * s).toFloat(),
++            cy = (my + midU * s + midV * c).toFloat(),
++            width = (width + 2 * pad).toFloat(),
++            height = (height + 2 * pad).toFloat(),
++            angle = angle.toFloat(),
++        )
++    }
++
++    private fun recognize(image: RgbImage, box: Box): String? {
++        // Keep the text upright: a steep negative angle would otherwise read bottom-to-top.
++        val angle = if (box.angle < -1.4f && abs(box.angle) <= 1.6f) box.angle + Math.PI.toFloat() else box.angle
++        val width = ceil(LINE_HEIGHT * box.width / box.height).toInt().coerceIn(16, MAX_LINE_WIDTH)
++        val c = cos(angle)
++        val s = sin(angle)
++        val crop = IntArray(width * LINE_HEIGHT)
++        for (y in 0 until LINE_HEIGHT) {
++            val v = ((y + 0.5f) / LINE_HEIGHT - 0.5f) * box.height
++            for (x in 0 until width) {
++                val u = ((x + 0.5f) / width - 0.5f) * box.width
++                crop[y * width + x] = image.sample(box.cx + u * c - v * s, box.cy + u * s + v * c)
++            }
++        }
++        // The model expects at least 320 columns; the zero padding on the right is mid-grey.
++        val padded = max(width, 320)
++        val data = toTensorData(RgbImage(width, LINE_HEIGHT, crop), padded)
++        return run(recognizer, data, padded, LINE_HEIGHT) { tensor ->
++            val classes = tensor.info.shape[2].toInt()
++            val buffer = tensor.floatBuffer
++            val scores = FloatArray(buffer.remaining()).also { buffer.get(it) }
++            decode(scores, classes)
++        }.takeIf { it.isNotBlank() }
++    }
++
++    /** Greedy CTC decoding: best class per step, repeats collapsed, class 0 is "blank". */
++    private fun decode(scores: FloatArray, classes: Int): String {
++        val text = StringBuilder()
++        var confidence = 0f
++        var emitted = 0
++        var previous = 0
++        for (step in 0 until scores.size / classes) {
++            val offset = step * classes
++            var best = 0
++            for (k in 1 until classes) if (scores[offset + k] > scores[offset + best]) best = k
++            if (best != 0 && best != previous) {
++                text.append(characters.getOrElse(best) { "" })
++                confidence += scores[offset + best]
++                emitted++
++            }
++            previous = best
++        }
++        return if (emitted > 0 && confidence / emitted >= 0.5f) text.toString().trim() else ""
++    }
++
++    /** NCHW float data in BGR order, scaled to [-1, 1]. */
++    private fun toTensorData(image: RgbImage, tensorWidth: Int): FloatArray {
++        val area = tensorWidth * image.height
++        val data = FloatArray(3 * area)
++        for (y in 0 until image.height) for (x in 0 until image.width) {
++            val p = image.pixels[y * image.width + x]
++            for (channel in 0..2) {
++                data[channel * area + y * tensorWidth + x] = ((p shr (8 * channel)) and 0xFF) / 127.5f - 1f
++            }
++        }
++        return data
++    }
++
++    private fun <T> run(session: OrtSession, data: FloatArray, w: Int, h: Int, read: (OnnxTensor) -> T): T {
++        val shape = longArrayOf(1, 3, h.toLong(), w.toLong())
++        OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape).use { tensor ->
++            session.run(mapOf(session.inputNames.first() to tensor)).use { result ->
++                return read(result.get(0) as OnnxTensor)
++            }
++        }
++    }
++
++    override fun close() {
++        detector.close()
++        recognizer.close()
++    }
++
++    private companion object {
++        const val DETECT_SIDE = 1280
++        const val LINE_HEIGHT = 48
++        const val MAX_LINE_WIDTH = 1600
++        const val MAX_LINES = 80
++    }
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/SearchEffects.kt b/app/src/main/java/com/iris/gallery/search/SearchEffects.kt
+new file mode 100644
+index 0000000..4feb16b
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/SearchEffects.kt
+@@ -0,0 +1,50 @@
++package com.iris.gallery.search
++
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.platform.LocalContext
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.compose.LocalLifecycleOwner
++import androidx.lifecycle.repeatOnLifecycle
++import kotlinx.coroutines.delay
++
++/** Keeps the index up to date while the app is on screen, or erases it when the feature is off. */
++@Composable
++fun SmartSearchIndexing(mediaKey: Any?) {
++    val context = LocalContext.current.applicationContext
++    val enabled by remember { SmartSearch.enabled(context) }.collectAsState()
++    val lifecycle = LocalLifecycleOwner.current.lifecycle
++    LaunchedEffect(enabled, mediaKey, lifecycle) {
++        if (enabled) {
++            SearchIndexJob.schedule(context)
++            SmartSearch.warmUp(context)
++            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
++                delay(1500) // let the grid settle, and coalesce bursts of media changes
++                SmartSearch.index(context)
++            }
++        } else {
++            SearchIndexJob.cancel(context)
++            SmartSearch.clear(context)
++        }
++    }
++}
++
++/** Ids of pictures matching [query] by text or content. Empty while the feature is off. */
++@Composable
++fun rememberContentMatches(query: String): Set<Long> {
++    val context = LocalContext.current.applicationContext
++    val revision by SmartSearch.revision.collectAsState()
++    var result by remember { mutableStateOf("" to emptySet<Long>()) }
++    LaunchedEffect(query, revision) {
++        if (query.isNotBlank()) {
++            delay(100) // coalesce fast typing
++            result = query to SmartSearch.search(context, query)
++        }
++    }
++    return if (query.isNotBlank() && result.first == query) result.second else emptySet()
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/SearchIndex.kt b/app/src/main/java/com/iris/gallery/search/SearchIndex.kt
+new file mode 100644
+index 0000000..0fcd689
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/SearchIndex.kt
+@@ -0,0 +1,111 @@
++package com.iris.gallery.search
++
++import android.content.ContentValues
++import android.content.Context
++import android.database.sqlite.SQLiteDatabase
++import android.database.sqlite.SQLiteOpenHelper
++import java.nio.ByteBuffer
++
++/** What has been learned about each picture. Lives in app-private storage and is excluded from backups. */
++internal class SearchIndex private constructor(context: Context) :
++    SQLiteOpenHelper(context, NAME, null, VERSION) {
++
++    class Row(val id: Long, val text: String, val embedding: FloatArray?)
++
++    override fun onCreate(db: SQLiteDatabase) {
++        db.execSQL(
++            "CREATE TABLE media (id INTEGER PRIMARY KEY, modified INTEGER NOT NULL, " +
++                "size INTEGER NOT NULL, text TEXT NOT NULL, embedding BLOB)",
++        )
++    }
++
++    // Added without a version bump, so an index built by an earlier build of this patch is kept.
++    override fun onOpen(db: SQLiteDatabase) {
++        db.execSQL("CREATE TABLE IF NOT EXISTS concept (phrase TEXT PRIMARY KEY, vector BLOB NOT NULL)")
++    }
++
++    // The index can always be rebuilt, so a schema or model change just starts over.
++    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
++        db.execSQL("DROP TABLE IF EXISTS media")
++        db.execSQL("DROP TABLE IF EXISTS concept")
++        onCreate(db)
++    }
++
++    /** id -> (date modified, size) for every indexed file. */
++    fun versions(): Map<Long, Pair<Long, Long>> =
++        readableDatabase.rawQuery("SELECT id, modified, size FROM media", null).use { c ->
++            buildMap { while (c.moveToNext()) put(c.getLong(0), c.getLong(1) to c.getLong(2)) }
++        }
++
++    fun put(id: Long, modified: Long, size: Long, text: String, embedding: FloatArray?) {
++        val values = ContentValues().apply {
++            put("id", id)
++            put("modified", modified)
++            put("size", size)
++            put("text", text)
++            put("embedding", embedding?.let(::toBytes))
++        }
++        writableDatabase.insertWithOnConflict("media", null, values, SQLiteDatabase.CONFLICT_REPLACE)
++    }
++
++    fun delete(ids: Collection<Long>) {
++        if (ids.isEmpty()) return
++        val db = writableDatabase
++        db.beginTransaction()
++        try {
++            ids.forEach { db.delete("media", "id = ?", arrayOf(it.toString())) }
++            db.setTransactionSuccessful()
++        } finally {
++            db.endTransaction()
++        }
++    }
++
++    fun rows(): List<Row> =
++        readableDatabase.rawQuery("SELECT id, text, embedding FROM media", null).use { c ->
++            buildList {
++                while (c.moveToNext()) {
++                    add(Row(c.getLong(0), c.getString(1), c.getBlob(2)?.let(::toFloats)))
++                }
++            }
++        }
++
++    /** Query phrases whose embeddings have already been worked out. */
++    fun concepts(): Map<String, FloatArray> =
++        readableDatabase.rawQuery("SELECT phrase, vector FROM concept", null).use { c ->
++            buildMap { while (c.moveToNext()) put(c.getString(0), toFloats(c.getBlob(1))) }
++        }
++
++    fun putConcept(phrase: String, vector: FloatArray) {
++        val values = ContentValues().apply {
++            put("phrase", phrase)
++            put("vector", toBytes(vector))
++        }
++        writableDatabase.insertWithOnConflict("concept", null, values, SQLiteDatabase.CONFLICT_REPLACE)
++    }
++
++    private fun toBytes(vector: FloatArray): ByteArray =
++        ByteBuffer.allocate(vector.size * 4).also { it.asFloatBuffer().put(vector) }.array()
++
++    private fun toFloats(bytes: ByteArray): FloatArray =
++        FloatArray(bytes.size / 4).also { ByteBuffer.wrap(bytes).asFloatBuffer().get(it) }
++
++    companion object {
++        private const val NAME = "search_index.db"
++        private const val VERSION = 1
++
++        @Volatile
++        private var instance: SearchIndex? = null
++
++        fun exists(context: Context): Boolean = context.getDatabasePath(NAME).exists()
++
++        fun get(context: Context): SearchIndex = instance ?: synchronized(this) {
++            instance ?: SearchIndex(context.applicationContext).also { instance = it }
++        }
++
++        fun destroy(context: Context) = synchronized(this) {
++            instance?.close()
++            instance = null
++            context.deleteDatabase(NAME)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/SearchIndexJob.kt b/app/src/main/java/com/iris/gallery/search/SearchIndexJob.kt
+new file mode 100644
+index 0000000..28f5a3e
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/SearchIndexJob.kt
+@@ -0,0 +1,52 @@
++package com.iris.gallery.search
++
++import android.app.job.JobInfo
++import android.app.job.JobParameters
++import android.app.job.JobScheduler
++import android.app.job.JobService
++import android.content.ComponentName
++import android.content.Context
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.launch
++
++/** Catches up on new pictures while the phone is charging, even if the app is closed. */
++class SearchIndexJob : JobService() {
++    private var work: Job? = null
++
++    override fun onStartJob(params: JobParameters): Boolean {
++        work = CoroutineScope(Dispatchers.Default).launch {
++            SmartSearch.index(applicationContext)
++            jobFinished(params, false)
++        }
++        return true
++    }
++
++    // Android limits how long a job may run. Progress is saved, so just ask to be run again.
++    override fun onStopJob(params: JobParameters): Boolean {
++        work?.cancel()
++        return true
++    }
++
++    companion object {
++        private const val JOB_ID = 0x5EA2C4
++
++        fun schedule(context: Context) {
++            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
++            if (scheduler.getPendingJob(JOB_ID) != null) return
++            scheduler.schedule(
++                JobInfo.Builder(JOB_ID, ComponentName(context, SearchIndexJob::class.java))
++                    .setPeriodic(6 * 60 * 60 * 1000L)
++                    .setRequiresCharging(true)
++                    .setRequiresBatteryNotLow(true)
++                    .setPersisted(true)
++                    .build(),
++            )
++        }
++
++        fun cancel(context: Context) {
++            context.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/SearchRanking.kt b/app/src/main/java/com/iris/gallery/search/SearchRanking.kt
+new file mode 100644
+index 0000000..eb287e2
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/SearchRanking.kt
+@@ -0,0 +1,74 @@
++package com.iris.gallery.search
++
++import java.text.Normalizer
++import java.util.Locale
++import kotlin.math.exp
++
++/** Decides whether an indexed picture answers a query. Pure functions. */
++object SearchRanking {
++    private val marks = Regex("\\p{Mn}+")
++    private val whitespace = Regex("\\s+")
++
++    /** Lower-cased, accent-free, single-spaced. */
++    fun normalize(text: String): String =
++        Normalizer.normalize(text, Normalizer.Form.NFKD)
++            .replace(marks, "")
++            .lowercase(Locale.ROOT)
++            .replace(whitespace, " ")
++            .trim()
++
++    /** [text] and [query] must already be [normalize]d. */
++    fun textMatches(text: String, query: String): Boolean {
++        if (query.length < 2 || text.isEmpty()) return false
++        val words = query.split(' ')
++        val allWords = words.all { word ->
++            // Short words must start a word, or "cat" would match "indicate".
++            if (word.length <= 3) startsAWord(text, word) else text.contains(word)
++        }
++        // OCR often drops the spaces between words.
++        return allWords || (words.size > 1 && text.replace(" ", "").contains(query.replace(" ", "")))
++    }
++
++    private fun startsAWord(text: String, word: String): Boolean {
++        var at = text.indexOf(word)
++        while (at >= 0) {
++            if (at == 0 || !text[at - 1].isLetterOrDigit()) return true
++            at = text.indexOf(word, at + 1)
++        }
++        return false
++    }
++
++    /** For a query in quotes, the normalized phrase inside them; otherwise null. */
++    fun quoted(query: String): String? {
++        val trimmed = query.trim()
++        if (trimmed.length < 3 || trimmed.first() !in "\"\u201C" || trimmed.last() !in "\"\u201D") return null
++        return normalize(trimmed.substring(1, trimmed.length - 1))
++    }
++
++    /** Phrases whose embeddings are averaged to describe the query. */
++    fun queryPrompts(query: String): List<String> = listOf("a photo of $query", "a photo of a $query")
++
++    /** Generic descriptions that any picture fits. A real match has to beat all of them. */
++    val neutralPrompts = listOf("a photo", "a picture", "an image", "a photo of something", "an object")
++
++    /**
++     * CLIP's raw similarities sit in a narrow band that shifts from query to query, so instead of a
++     * fixed cut-off the query competes against the neutral prompts (softmax at CLIP's scale of 100).
++     */
++    fun conceptMatches(image: FloatArray, query: FloatArray, neutrals: List<FloatArray>): Boolean {
++        val similarity = dot(image, query)
++        if (similarity < MIN_SIMILARITY) return false
++        var others = 0f
++        for (neutral in neutrals) others += exp(100f * (dot(image, neutral) - similarity))
++        return 1f / (1f + others) >= MIN_PROBABILITY
++    }
++
++    fun dot(a: FloatArray, b: FloatArray): Float {
++        var sum = 0f
++        for (i in a.indices) sum += a[i] * b[i]
++        return sum
++    }
++
++    const val MIN_SIMILARITY = 0.21f
++    const val MIN_PROBABILITY = 0.6f
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/SearchSettingRow.kt b/app/src/main/java/com/iris/gallery/search/SearchSettingRow.kt
+new file mode 100644
+index 0000000..0aaf606
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/SearchSettingRow.kt
+@@ -0,0 +1,31 @@
++package com.iris.gallery.search
++
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.remember
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.stringResource
++import com.iris.gallery.R
++import com.iris.gallery.ui.SettingsSwitchRow
++
++/** The "Search inside photos" switch, with indexing progress. */
++@Composable
++fun SmartSearchSettingRow() {
++    val context = LocalContext.current.applicationContext
++    val enabled by remember { SmartSearch.enabled(context) }.collectAsState()
++    val index by SmartSearch.status.collectAsState()
++    val description = stringResource(R.string.settings_smart_search_desc)
++    val progress = when {
++        !enabled -> null
++        index.failed -> stringResource(R.string.smart_search_status_failed)
++        index.total == 0 -> null
++        else -> stringResource(R.string.smart_search_status, index.indexed, index.total)
++    }
++    SettingsSwitchRow(
++        title = stringResource(R.string.settings_smart_search_title),
++        subtitle = if (progress == null) description else "$description\n$progress",
++        checked = enabled,
++        onCheckedChange = { SmartSearch.setEnabled(context, it) }
++    )
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/SmartSearch.kt b/app/src/main/java/com/iris/gallery/search/SmartSearch.kt
+new file mode 100644
+index 0000000..d65d1da
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/SmartSearch.kt
+@@ -0,0 +1,307 @@
++package com.iris.gallery.search
++
++import ai.onnxruntime.OrtEnvironment
++import ai.onnxruntime.OrtSession
++import android.Manifest
++import android.content.ContentUris
++import android.content.Context
++import android.content.pm.PackageManager
++import android.net.Uri
++import android.os.Build
++import android.os.Environment
++import android.provider.MediaStore
++import android.util.Log
++import androidx.core.content.ContextCompat
++import java.io.FileInputStream
++import java.nio.channels.FileChannel
++import java.util.concurrent.ConcurrentHashMap
++import kotlin.math.sqrt
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.update
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++
++data class IndexStatus(
++    val indexed: Int = 0,
++    val total: Int = 0,
++    val running: Boolean = false,
++    val failed: Boolean = false,
++)
++
++/** On-device search by the text in a picture and by what it shows. */
++object SmartSearch {
++    private const val TAG = "SmartSearch"
++    private const val KEY_ENABLED = "enabled"
++
++    private val indexLock = Mutex()
++    private val loadLock = Mutex()
++    private val encoderLock = Mutex()
++    private val _status = MutableStateFlow(IndexStatus())
++    val status: StateFlow<IndexStatus> = _status.asStateFlow()
++
++    /** Bumps whenever the index gains or loses entries, so visible results can refresh. */
++    private val _revision = MutableStateFlow(0)
++    val revision: StateFlow<Int> = _revision.asStateFlow()
++
++    // The whole index, held in memory so that typing never waits on the database.
++    private val rows = ConcurrentHashMap<Long, SearchIndex.Row>()
++    private val concepts = ConcurrentHashMap<String, FloatArray>()
++    private var loaded = false
++    private var textEncoder: ClipTextEncoder? = null // guarded by encoderLock
++
++    private val _enabled = MutableStateFlow(false)
++
++    /** Off until the person turns it on. */
++    fun enabled(context: Context): StateFlow<Boolean> {
++        // Falls back to where the first version of this patch kept the switch, so it stays on.
++        val earlier = context.getSharedPreferences("iris_gallery_settings", Context.MODE_PRIVATE)
++        _enabled.value = preferences(context).getBoolean(KEY_ENABLED, earlier.getBoolean("smart_search", false))
++        return _enabled.asStateFlow()
++    }
++
++    fun setEnabled(context: Context, value: Boolean) {
++        preferences(context).edit().putBoolean(KEY_ENABLED, value).apply()
++        _enabled.value = value
++    }
++
++    private fun preferences(context: Context) =
++        context.applicationContext.getSharedPreferences("smart_search", Context.MODE_PRIVATE)
++
++    private val environment: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
++
++    private class MediaFile(val id: Long, val uri: Uri, val modified: Long, val size: Long)
++
++    /** Indexes everything new or changed, newest first. Safe to cancel; progress is kept. */
++    suspend fun index(context: Context) = withContext(Dispatchers.Default) {
++        val app = context.applicationContext
++        val enabled = enabled(app)
++        indexLock.withLock {
++            if (!enabled.value) return@withLock
++            try {
++                // null means "could not look", which must not be mistaken for "everything was deleted".
++                val media = queryImages(app) ?: return@withLock
++                load(app)
++                val index = SearchIndex.get(app)
++                val known = index.versions()
++                val present = media.mapTo(HashSet()) { it.id }
++                val gone = known.keys.filterNot { it in present }
++                index.delete(gone)
++                gone.forEach(rows::remove)
++                if (gone.isNotEmpty()) _revision.update { it + 1 }
++
++                val pending = media.filter { known[it.id] != (it.modified to it.size) }
++                var done = media.size - pending.size
++                _status.value = IndexStatus(done, media.size, running = pending.isNotEmpty())
++                if (pending.isEmpty()) {
++                    prepareConcepts(app)
++                    return@withLock
++                }
++
++                val options = OrtSession.SessionOptions().apply {
++                    setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(1, 4))
++                }
++                options.use {
++                    OcrEngine(
++                        environment,
++                        openModel(app, "ocr_det.onnx", options),
++                        openModel(app, "ocr_rec.onnx", options),
++                    ).use { ocr ->
++                        ClipImageEncoder(environment, openModel(app, "clip_vision.onnx", options)).use { clip ->
++                            for (file in pending) {
++                                ensureActive()
++                                if (!enabled.value) break
++                                var text = ""
++                                var embedding: FloatArray? = null
++                                try {
++                                    val image = loadRgbImage(app, file.uri)
++                                    embedding = clip.encode(image)
++                                    text = SearchRanking.normalize(ocr.read(image) { ensureActive() }.joinToString(" "))
++                                } catch (e: CancellationException) {
++                                    throw e
++                                } catch (e: Exception) {
++                                    // Stored anyway so a damaged file is not retried until it changes.
++                                    Log.w(TAG, "Could not index item ${file.id}", e)
++                                } catch (e: OutOfMemoryError) {
++                                    Log.w(TAG, "Not enough memory for item ${file.id}", e)
++                                }
++                                index.put(file.id, file.modified, file.size, text, embedding)
++                                rows[file.id] = SearchIndex.Row(file.id, text, embedding)
++                                done++
++                                _status.value = IndexStatus(done, media.size, running = true)
++                                if (done % 20 == 0) _revision.update { it + 1 }
++                            }
++                        }
++                    }
++                }
++                _revision.update { it + 1 }
++                prepareConcepts(app)
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Throwable) {
++                Log.e(TAG, "Indexing stopped", e)
++                _status.update { it.copy(failed = true) }
++            } finally {
++                _status.update { it.copy(running = false) }
++            }
++        }
++    }
++
++    /** Deletes everything the index knows. */
++    suspend fun clear(context: Context) = withContext(Dispatchers.IO) {
++        if (!SearchIndex.exists(context)) return@withContext
++        indexLock.withLock {
++            loadLock.withLock {
++                encoderLock.withLock {
++                    SearchIndex.destroy(context)
++                    rows.clear()
++                    concepts.clear()
++                    loaded = false
++                    closeTextEncoder()
++                }
++            }
++            _status.value = IndexStatus()
++            _revision.update { it + 1 }
++        }
++    }
++
++    /** Reads the index into memory ahead of the first search. */
++    suspend fun warmUp(context: Context) = withContext(Dispatchers.IO) {
++        if (SearchIndex.exists(context)) load(context.applicationContext)
++    }
++
++    private suspend fun load(context: Context) = loadLock.withLock {
++        if (loaded) return@withLock
++        val index = SearchIndex.get(context)
++        index.rows().forEach { rows[it.id] = it }
++        concepts.putAll(index.concepts())
++        loaded = true
++    }
++
++    /**
++     * MediaStore ids of pictures whose text or content matches [query]. For any single word in
++     * [VisualWords] this runs no model once [prepareConcepts] has finished.
++     */
++    suspend fun search(context: Context, query: String): Set<Long> = withContext(Dispatchers.Default) {
++        val app = context.applicationContext
++        val quoted = SearchRanking.quoted(query)
++        val normalized = quoted ?: SearchRanking.normalize(query)
++        if (normalized.length < 2 || !SearchIndex.exists(app)) return@withContext emptySet()
++        try {
++            load(app)
++            // Quotes ask for text only.
++            val phrase = if (quoted == null) VisualWords.concept(normalized) else null
++            val concept = phrase?.let { conceptVector(app, it) }
++            val neutrals = if (concept == null) emptyList() else neutralVectors(app)
++            rows.values.filter { row ->
++                val inText = SearchRanking.textMatches(row.text, normalized) &&
++                    (quoted == null || row.text.replace(" ", "").contains(quoted.replace(" ", "")))
++                inText || (concept != null && row.embedding != null &&
++                    SearchRanking.conceptMatches(row.embedding, concept, neutrals))
++            }.mapTo(HashSet()) { it.id }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            Log.e(TAG, "Search failed", e)
++            emptySet()
++        }
++    }
++
++    /** Works out, once, the embedding of every word that can match picture content. */
++    private suspend fun prepareConcepts(context: Context) {
++        // Returning early here also leaves a model loaded for a multi-word search alone.
++        val missing = VisualWords.things.filterNot(concepts::containsKey)
++        if (missing.isEmpty()) return
++        neutralVectors(context)
++        for (word in missing) {
++            currentCoroutineContext().ensureActive()
++            if (!enabled(context).value) return
++            conceptVector(context, word)
++        }
++        // The language model is large and, from here on, only needed for multi-word queries.
++        encoderLock.withLock { closeTextEncoder() }
++    }
++
++    private suspend fun conceptVector(context: Context, phrase: String): FloatArray =
++        cachedVector(context, phrase) { encoder ->
++            val prompts = SearchRanking.queryPrompts(phrase).map(encoder::encode)
++            val mean = FloatArray(prompts[0].size) { i -> prompts.map { it[i] }.sum() }
++            val norm = sqrt(SearchRanking.dot(mean, mean))
++            for (i in mean.indices) mean[i] /= norm
++            mean
++        }
++
++    private suspend fun neutralVectors(context: Context): List<FloatArray> =
++        SearchRanking.neutralPrompts.map { prompt ->
++            cachedVector(context, "neutral:$prompt") { it.encode(prompt) }
++        }
++
++    private suspend fun cachedVector(
++        context: Context,
++        key: String,
++        compute: (ClipTextEncoder) -> FloatArray,
++    ): FloatArray = concepts[key] ?: encoderLock.withLock {
++        concepts[key] ?: compute(textEncoder(context)).also {
++            SearchIndex.get(context).putConcept(key, it)
++            concepts[key] = it
++        }
++    }
++
++    private fun textEncoder(context: Context): ClipTextEncoder = textEncoder ?: ClipTextEncoder(
++        environment,
++        OrtSession.SessionOptions().use {
++            it.setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(1, 4))
++            openModel(context, "clip_text.onnx", it)
++        },
++        context.assets.open("search/clip_bpe.bin").use { ClipTokenizer(it) },
++    ).also { textEncoder = it }
++
++    private fun closeTextEncoder() {
++        textEncoder?.close()
++        textEncoder = null
++    }
++
++    /** Memory-maps a model out of the APK, so it is neither copied to storage nor onto the Java heap. */
++    private fun openModel(context: Context, name: String, options: OrtSession.SessionOptions): OrtSession =
++        context.assets.openFd("search/$name").use { asset ->
++            val buffer = FileInputStream(asset.fileDescriptor).channel.map(
++                FileChannel.MapMode.READ_ONLY, asset.startOffset, asset.declaredLength,
++            )
++            environment.createSession(buffer, options)
++        }
++
++    private fun queryImages(context: Context): List<MediaFile>? {
++        fun granted(permission: String) =
++            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
++        val canRead = when {
++            Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager() -> true
++            Build.VERSION.SDK_INT >= 34 && granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) -> true
++            Build.VERSION.SDK_INT >= 33 -> granted(Manifest.permission.READ_MEDIA_IMAGES)
++            else -> granted(Manifest.permission.READ_EXTERNAL_STORAGE)
++        }
++        if (!canRead) return null
++        val collection = MediaStore.Images.Media.getContentUri("external")
++        val projection = arrayOf(
++            MediaStore.Images.Media._ID,
++            MediaStore.Images.Media.DATE_MODIFIED,
++            MediaStore.Images.Media.SIZE,
++        )
++        // System trash is left out by MediaStore itself, and vault items are not in MediaStore at all.
++        return context.contentResolver.query(
++            collection, projection, null, null, "${MediaStore.Images.Media.DATE_MODIFIED} DESC",
++        )?.use { cursor ->
++            buildList {
++                while (cursor.moveToNext()) {
++                    val id = cursor.getLong(0)
++                    add(MediaFile(id, ContentUris.withAppendedId(collection, id), cursor.getLong(1), cursor.getLong(2)))
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/iris/gallery/search/VisualWords.kt b/app/src/main/java/com/iris/gallery/search/VisualWords.kt
+new file mode 100644
+index 0000000..c756007
+--- /dev/null
++++ b/app/src/main/java/com/iris/gallery/search/VisualWords.kt
+@@ -0,0 +1,74 @@
++package com.iris.gallery.search
++
++/**
++ * Decides whether a query asks for something you can see. CLIP will find a "best match" for any word
++ * at all, so without this a search for "little" returns pet photos. Only queries built around a word
++ * in [things] are matched against picture content; everything else searches text only.
++ *
++ * To make another word find pictures, add it (in the singular) to [things].
++ */
++object VisualWords {
++    private fun words(list: String) = list.trim().split(Regex("\\s+")).toSet()
++
++    val things = words(
++        """
++        animal pet dog puppy cat kitten horse pony bird duck goose chicken rooster parrot owl eagle penguin
++        swan fish shark whale dolphin rabbit bunny hamster mouse rat squirrel turtle snake frog lizard
++        bear deer cow pig sheep goat lion tiger elephant giraffe zebra monkey wolf fox butterfly bee
++        spider insect
++        person people man men woman women child children kid baby girl boy face selfie crowd family
++        wedding bride
++        car truck van bus train tram bicycle bike motorcycle scooter boat ship airplane plane helicopter
++        rocket vehicle
++        beach ocean sea lake river waterfall mountain hill forest woods tree flower plant leaf leaves
++        grass garden park sky cloud sunset sunrise rainbow snow rain desert rock island moon star
++        landscape
++        city street road building house home bridge church temple castle tower skyscraper room kitchen
++        bedroom bathroom office classroom restaurant cafe bar shop store market stadium airport station
++        museum zoo aquarium farm playground pool fountain
++        food meal breakfast lunch dinner dessert cake pizza burger sandwich salad soup sushi pasta bread
++        fruit apple banana orange strawberry grape lemon watermelon vegetable tomato potato egg meat
++        coffee tea drink beer wine cocktail cream cookie donut chocolate candy
++        chair table couch sofa bed desk lamp window door mirror clock phone computer laptop keyboard
++        monitor screen television tv camera book newspaper magazine bag backpack purse shoe boot hat
++        glasses sunglasses watch jewelry ring dress shirt jacket suit uniform costume toy doll ball
++        guitar piano drum violin instrument bottle cup mug glass plate bowl fork knife spoon umbrella
++        candle balloon gift present tent campfire fire fireplace flag sign poster map kite skateboard
++        surfboard
++        document receipt screenshot menu ticket card whiteboard blackboard handwriting drawing painting
++        sketch art artwork cartoon meme chart graph diagram barcode
++        party birthday concert firework fireworks graduation christmas halloween pumpkin
++        swimming hiking skiing snowboarding surfing camping fishing cooking dancing running cycling
++        soccer football basketball baseball tennis golf
++        statue sculpture graffiti neon
++        """,
++    )
++
++    /** Words that may describe or join things but don't make a query visual on their own. */
++    private val helpers = words(
++        """
++        a an the of in on at with and my our
++        black white red blue green yellow orange purple pink brown gray grey gold golden silver
++        little small big large tall tiny old young new cute happy sleeping wooden night day
++        ice hot
++        """,
++    )
++
++    private fun singular(word: String): String {
++        if (word in things) return word
++        val candidates = listOfNotNull(
++            word.removeSuffix("s"),
++            word.removeSuffix("es"),
++            if (word.endsWith("ies")) word.removeSuffix("ies") + "y" else null,
++        )
++        return candidates.firstOrNull { it != word && it in things } ?: word
++    }
++
++    /** The phrase to match against picture content, or null to search text only. */
++    fun concept(normalizedQuery: String): String? {
++        val words = normalizedQuery.split(' ').map(::singular)
++        if (words.none { it in things }) return null
++        if (!words.all { it in things || it in helpers }) return null
++        return words.joinToString(" ")
++    }
++}
+diff --git a/app/src/main/java/com/iris/gallery/ui/AlbumsScreen.kt b/app/src/main/java/com/iris/gallery/ui/AlbumsScreen.kt
+index 369fcdd..eb6fd34 100644
+--- a/app/src/main/java/com/iris/gallery/ui/AlbumsScreen.kt
++++ b/app/src/main/java/com/iris/gallery/ui/AlbumsScreen.kt
+@@ -1221,9 +1221,10 @@ fun AlbumsGrid(
+         }
+     }
+ 
+-    val globalSearchMedia = remember(images, searchQuery, globalAlbumSearch) {
++    val contentMatches = com.iris.gallery.search.rememberContentMatches(if (globalAlbumSearch) searchQuery else "")
++    val globalSearchMedia = remember(images, searchQuery, globalAlbumSearch, contentMatches) {
+         if (searchQuery.isBlank() || !globalAlbumSearch) emptyList()
+-        else filterMediaList(images, searchQuery)
++        else filterMediaList(images, searchQuery, contentMatches)
+     }
+ 
+     val spacingDp = gridSpacing.dp.dp
+diff --git a/app/src/main/java/com/iris/gallery/ui/GalleryScaffold.kt b/app/src/main/java/com/iris/gallery/ui/GalleryScaffold.kt
+index 7977567..3f744c0 100644
+--- a/app/src/main/java/com/iris/gallery/ui/GalleryScaffold.kt
++++ b/app/src/main/java/com/iris/gallery/ui/GalleryScaffold.kt
+@@ -237,7 +237,11 @@ import com.iris.gallery.ui.AlbumPickerSheet
+ import com.iris.gallery.R
+ import java.io.File
+ 
+-internal fun filterMediaList(list: List<MediaImage>, query: String): List<MediaImage> {
++internal fun filterMediaList(
++    list: List<MediaImage>,
++    query: String,
++    contentMatches: Set<Long> = emptySet(),
++): List<MediaImage> {
+     if (query.isBlank()) return list
+     val q = query.trim()
+     val qLower = q.lowercase()
+@@ -254,7 +258,8 @@ internal fun filterMediaList(list: List<MediaImage>, query: String): List<MediaI
+             ((qLower == "pano" || qLower == "panorama") && item.isPanorama)
+     }
+     return list.filter { item ->
+-        matchesSingle(item) || (item.pairedRaw != null && matchesSingle(item.pairedRaw))
++        matchesSingle(item) || (item.pairedRaw != null && matchesSingle(item.pairedRaw)) ||
++            item.id in contentMatches || (item.pairedRaw != null && item.pairedRaw.id in contentMatches)
+     }
+ }
+ 
+@@ -932,11 +937,17 @@ internal fun GalleryScaffold(
+         }
+     }
+ 
+-    val displayedFavoritePhotos = remember(favoriteImages, fileSearchQuery) { filterMediaList(favoriteImages, fileSearchQuery) }
+-    val displayedMedia = remember(images, fileSearchQuery) { filterMediaList(images, fileSearchQuery) }
+-    val displayedPhotos = remember(images, fileSearchQuery) {
++    com.iris.gallery.search.SmartSearchIndexing(mediaKey = images)
++    val contentMatches = com.iris.gallery.search.rememberContentMatches(fileSearchQuery)
++    val displayedFavoritePhotos = remember(favoriteImages, fileSearchQuery, contentMatches) {
++        filterMediaList(favoriteImages, fileSearchQuery, contentMatches)
++    }
++    val displayedMedia = remember(images, fileSearchQuery, contentMatches) {
++        filterMediaList(images, fileSearchQuery, contentMatches)
++    }
++    val displayedPhotos = remember(images, fileSearchQuery, contentMatches) {
+         val allPhotos = images.filterNot { it.isVideo }
+-        filterMediaList(allPhotos, fileSearchQuery)
++        filterMediaList(allPhotos, fileSearchQuery, contentMatches)
+     }
+     val displayedVideos = remember(images, fileSearchQuery) {
+         val allVideos = images.filter { it.isVideo }
+@@ -951,9 +962,9 @@ internal fun GalleryScaffold(
+         }
+     }
+     val effectiveAlbumMediaSort = selectedAlbum?.id?.let { albumMediaSortOverrides[it] } ?: albumMediaSort
+-    val displayedAlbumPhotos = remember(selectedAlbum, fileSearchQuery, effectiveAlbumMediaSort, settings.timelineDateSource) {
++    val displayedAlbumPhotos = remember(selectedAlbum, fileSearchQuery, contentMatches, effectiveAlbumMediaSort, settings.timelineDateSource) {
+         selectedAlbum?.let { album ->
+-            val filtered = filterMediaList(album.images, fileSearchQuery)
++            val filtered = filterMediaList(album.images, fileSearchQuery, contentMatches)
+             when (effectiveAlbumMediaSort) {
+                 MediaSort.DATE_DESC -> filtered.sortedWith(com.iris.gallery.data.timelineComparator(settings.timelineDateSource))
+                 MediaSort.DATE_ASC -> filtered.sortedWith(
+@@ -1239,6 +1250,9 @@ internal fun GalleryScaffold(
+     }
+ 
+     Box(Modifier.fillMaxSize()) {
++        // GalleryScaffold is split into composable lambdas, each compiled to its own method.
++        // As one huge method it fails ART verification (VerifyError) when the app starts.
++        val galleryMain: @Composable BoxScope.() -> Unit = {
+         Scaffold(
+         topBar = {
+           if (!(destination == 3 && librarySection == "folder_view")) {
+@@ -2590,7 +2604,10 @@ internal fun GalleryScaffold(
+         }
+       }
+     }
++        }
++        galleryMain()
+ 
++        val galleryNavBars: @Composable BoxScope.() -> Unit = {
+     val floatingNavShowsLabels = !isLandscape && settings.navLabelMode != NavLabelMode.HIDDEN
+     val floatingNavAlwaysShowLabels = floatingNavShowsLabels && settings.navLabelMode == NavLabelMode.ALWAYS
+     AnimatedVisibility(
+@@ -2850,7 +2867,10 @@ internal fun GalleryScaffold(
+             }
+         }
+     }
++        }
++        galleryNavBars()
+ 
++        val galleryDialogs: @Composable BoxScope.() -> Unit = {
+     if (showSelectionProperties && selectedIds.isNotEmpty()) {
+         val selectedForProps = remember(activeMedia, selectedIds) {
+             activeMedia.filter { it.id in selectedIds }
+@@ -3310,6 +3330,8 @@ internal fun GalleryScaffold(
+             }
+         )
+     }
++        }
++        galleryDialogs()
+ 
+     var lastRootBackPressMs by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
+     var exitConfirmToast by remember { mutableStateOf<Toast?>(null) }
+@@ -3415,6 +3437,7 @@ internal fun GalleryScaffold(
+         )
+     }
+ 
++        val galleryViewer: @Composable BoxScope.() -> Unit = {
+     externalMedia?.let { media ->
+         val extItems = remember(media, externalMediaList) {
+             if (externalMediaList.any { it.id == media.id }) externalMediaList else listOf(media)
+@@ -3780,6 +3803,9 @@ internal fun GalleryScaffold(
+             resolveTargetRect = { mediaId -> activeViewerSourceKey?.let { boundsResolvers[it]?.invoke(mediaId) } },
+         ) }
+     }
++        }
++        galleryViewer()
++        val galleryOverlays: @Composable BoxScope.() -> Unit = {
+     AnimatedVisibility(
+         visible = editorImage != null,
+         enter = fadeIn(animationSpec = androidx.compose.animation.core.tween(220)) + slideInVertically(
+@@ -4073,6 +4099,8 @@ internal fun GalleryScaffold(
+                 onBack = { activeOverlayScreen = "settings" }
+             )
+         }
++        }
++        galleryOverlays()
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/iris/gallery/ui/SettingsScreen.kt b/app/src/main/java/com/iris/gallery/ui/SettingsScreen.kt
+index f2cc1e2..1b7e269 100644
+--- a/app/src/main/java/com/iris/gallery/ui/SettingsScreen.kt
++++ b/app/src/main/java/com/iris/gallery/ui/SettingsScreen.kt
+@@ -2155,6 +2155,7 @@ fun SettingsScreen(
+                         )
+                     }
+                 }
++                if (showGlobalAlbumSearch) add { com.iris.gallery.search.SmartSearchSettingRow() }
+                 if (showHiddenItemsToggle) {
+                     add {
+                         SettingsSwitchRow(
+diff --git a/app/src/main/res/values/strings_search.xml b/app/src/main/res/values/strings_search.xml
+new file mode 100644
+index 0000000..f665bb7
+--- /dev/null
++++ b/app/src/main/res/values/strings_search.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_smart_search_title">Search inside photos</string>
++    <string name="settings_smart_search_desc">Find pictures by the text in them or by what they show (English). Runs entirely on this device while the app is open or the phone is charging.</string>
++    <string name="smart_search_status">Indexed %1$d of %2$d photos</string>
++    <string name="smart_search_status_failed">Indexing failed. Reopen the app to retry.</string>
++</resources>
+diff --git a/app/src/main/res/xml/backup_rules.xml b/app/src/main/res/xml/backup_rules.xml
+index 8dd0958..f97f8f8 100644
+--- a/app/src/main/res/xml/backup_rules.xml
++++ b/app/src/main/res/xml/backup_rules.xml
+@@ -1,5 +1,9 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <full-backup-content>
++    <exclude domain="database" path="search_index.db" />
++    <exclude domain="database" path="search_index.db-journal" />
++    <exclude domain="database" path="search_index.db-wal" />
++    <exclude domain="database" path="search_index.db-shm" />
+     <exclude domain="file" path="vault" />
+     <exclude domain="file" path="vault_index.json" />
+     <exclude domain="file" path="trash" />
+diff --git a/app/src/main/res/xml/data_extraction_rules.xml b/app/src/main/res/xml/data_extraction_rules.xml
+index 1313b1f..c407c40 100644
+--- a/app/src/main/res/xml/data_extraction_rules.xml
++++ b/app/src/main/res/xml/data_extraction_rules.xml
+@@ -1,6 +1,10 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <data-extraction-rules>
+     <cloud-backup>
++        <exclude domain="database" path="search_index.db" />
++        <exclude domain="database" path="search_index.db-journal" />
++        <exclude domain="database" path="search_index.db-wal" />
++        <exclude domain="database" path="search_index.db-shm" />
+         <exclude domain="file" path="vault" />
+         <exclude domain="file" path="vault_index.json" />
+         <exclude domain="file" path="trash" />
+@@ -10,6 +14,10 @@
+         <exclude domain="sharedpref" path="library_preferences.xml" />
+     </cloud-backup>
+     <device-transfer>
++        <exclude domain="database" path="search_index.db" />
++        <exclude domain="database" path="search_index.db-journal" />
++        <exclude domain="database" path="search_index.db-wal" />
++        <exclude domain="database" path="search_index.db-shm" />
+         <exclude domain="file" path="vault" />
+         <exclude domain="file" path="vault_index.json" />
+         <exclude domain="file" path="trash" />

@@ -1,0 +1,124 @@
+# Builds the latest Iris Gallery release with iris-smart-search.patch applied, and publishes
+# a signed APK to this repository's Releases page for Obtainium to pick up.
+#
+# This repository needs only two files:
+#   iris-smart-search.patch
+#   .github/workflows/build.yml   (this file)
+# and three secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS.
+name: Build Iris with search
+
+on:
+  schedule:
+    - cron: "23 9 * * *" # once a day
+  workflow_dispatch:
+  push:
+    paths:
+      - iris-smart-search.patch
+      - .github/workflows/build.yml
+
+permissions:
+  contents: write # publish releases
+  actions: write # keep the daily schedule switched on
+
+concurrency:
+  group: build
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UPSTREAM: MohamadOday/iris-gallery
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # GitHub switches off schedules in public repositories after 60 quiet days.
+      - name: Keep schedule alive
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+      - uses: actions/checkout@v7
+
+      - name: Check for updates
+        id: check
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          patch=$(sha256sum iris-smart-search.patch | cut -c1-7)
+          version="${tag#v}-search.$patch"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Already built $version"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get the upstream source
+        if: steps.check.outputs.build
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.check.outputs.tag }}
+          path: src
+          fetch-depth: 0 # lets "git apply --3way" cope with small upstream changes
+
+      - name: Apply patch
+        if: steps.check.outputs.build
+        working-directory: src
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          git apply --3way ../iris-smart-search.patch
+          sed -i '/android.aapt2FromMavenOverride/d' gradle.properties
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"$VERSION\"/" app/build.gradle.kts
+
+      - uses: actions/setup-java@v6
+        if: steps.check.outputs.build
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/cache@v6
+        if: steps.check.outputs.build
+        with:
+          path: src/.search-models
+          key: search-models-${{ hashFiles('iris-smart-search.patch') }}
+
+      - name: Build
+        if: steps.check.outputs.build
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleOptimized -PirisAbi=arm64-v8a
+
+      - name: Sign and publish
+        if: steps.check.outputs.build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          VERSION: ${{ steps.check.outputs.version }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Add the KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS secrets."
+            exit 1
+          fi
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          apk="Iris-Gallery-$VERSION.apk"
+          trap 'rm -f "$RUNNER_TEMP/key.jks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/key.jks"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/key.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+            --out "$apk" src/app/build/outputs/apk/optimized/*.apk
+
+          permissions=$("$tools/aapt2" dump permissions "$apk")
+          if grep -q 'android.permission.INTERNET' <<< "$permissions"; then
+            echo "::error::The new version is asking for network access for some reason, ignoring."
+            exit 1
+          fi
+
+          gh release create "$VERSION" "$apk" --repo "$GITHUB_REPOSITORY" \
+            --title "$VERSION" --notes "Iris Gallery $TAG with search inside photos."
